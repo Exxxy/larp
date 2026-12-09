@@ -585,7 +585,9 @@ pub(crate) unsafe fn execute_split(
 /// consecutive records, each covering up to [`PART`] groups in x starting
 /// at the corresponding logical group base. Capacity covers the clamp's
 /// per-dispatch guard independently of the scene or output resolution.
-/// The GPU writes the nonempty command count after the records.
+/// The GPU writes the nonempty command count after the records. With
+/// [`SplitPath::Native`] it writes one ordinary dispatch record instead
+/// ([`NATIVE_BYTES`], no base, no count).
 /// Returns the scratch buffer and offset.
 pub(crate) fn bound_split(
     list: &HostList,
