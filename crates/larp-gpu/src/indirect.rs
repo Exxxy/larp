@@ -1017,7 +1017,7 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, SPLIT_COUNT_OFFSET, make_for, record_clamp_at};
+    use super::{IN_PARTS, SOURCE, SPLIT_BYTES, SPLIT_COUNT_OFFSET, make_for, record_clamp_at};
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -1142,7 +1142,9 @@ mod clamp_shader_tests {
 
         // 2. Test compute split (IN_PARTS) for 115,200 groups in x.
         let (split_src, split_src_p) = make_shared(256);
-        let (split_dst, split_dst_p) = make_shared(256);
+        // Exactly the split layout: SPLIT records plus the count at
+        // SPLIT_COUNT_OFFSET, so the resource itself bounds every access.
+        let (split_dst, split_dst_p) = make_shared(SPLIT_BYTES);
         let (split_budget, split_budget_p) = make_shared(256);
         // SAFETY: writing 3 dwords into 256-byte buffer.
         unsafe {
