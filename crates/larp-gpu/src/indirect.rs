@@ -53,7 +53,8 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
+    // the check below. Bit 4 (with bit 2): the device's dispatch limit
+    // covers GROUPS, so one record, as the title's, in place of the parts.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -291,6 +292,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (over) {
             groups = uint3(0, 0, 0);
         }
+        if (split && (has_count & 16u) != 0) {
+            // The device runs the whole record (up to GROUPS in x, y and z
+            // 1) as one ordinary dispatch: no base, no count. A record with
+            // no work is written as zeros, whatever its logical arguments
+            // were (the diagnostics above compared those).
+            bool empty = groups.x == 0u || groups.y == 0u || groups.z == 0u;
+            dst_args[dst_at] = empty ? 0u : groups.x;
+            dst_args[dst_at + 1u] = empty ? 0u : groups.y;
+            dst_args[dst_at + 2u] = empty ? 0u : groups.z;
+            return;
+        }
         if (split) {
             // Root constant followed by D3D12_DISPATCH_ARGUMENTS. The count
             // follows the fixed record area and excludes empty dispatches.
@@ -458,6 +470,54 @@ pub(crate) const PART_BYTES: u64 = 16;
 /// Offset of the GPU-produced command count from the first command.
 pub(crate) const SPLIT_COUNT_OFFSET: u64 = SPLIT as u64 * PART_BYTES;
 const SPLIT_BYTES: u64 = SPLIT_COUNT_OFFSET + 4;
+/// One ordinary `D3D12_DISPATCH_ARGUMENTS` record ([`SplitPath::Native`]).
+pub(crate) const NATIVE_BYTES: u64 = 12;
+
+/// How a dispatch that may pass [`PART`] groups in x is run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SplitPath {
+    /// One dispatch of the whole record: the device runs a one-dimensional
+    /// dispatch of up to [`GROUP_LIMIT`] groups (`Max1DDispatchSize`).
+    Native,
+    /// Up to [`SPLIT`] parts of [`PART`] groups, their count written by the
+    /// GPU ([`split_signature`]) or, without that signature, executed one
+    /// by one.
+    Parts,
+}
+
+/// The one-dimensional dispatch limit to rely on, from what the device
+/// reported (`D3D12_OPTIONS22.Max1DDispatchSize`; `None` where the runtime
+/// or device does not answer). Below the baseline of [`PART`] groups
+/// nothing larger than the baseline is believed.
+pub(crate) fn effective_dispatch_limit(reported: Option<u32>) -> u32 {
+    reported.map_or(PART, |limit| limit.max(PART))
+}
+
+/// The path for a device whose one-dimensional dispatch limit is `limit`
+/// ([`effective_dispatch_limit`]): native only where it covers the
+/// per-dispatch guard in full.
+pub(crate) fn split_path(limit: u32) -> SplitPath {
+    if limit >= GROUP_LIMIT { SplitPath::Native } else { SplitPath::Parts }
+}
+
+/// The one-dimensional dispatch limit of the host device, asked once, as
+/// the loaded runtime reports it.
+pub(crate) fn host_dispatch_limit() -> Option<(u32, Option<u32>)> {
+    static LIMIT: std::sync::OnceLock<Option<(u32, Option<u32>)>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let device = &host()?.device;
+        let reported = crate::byteviews::options22(device).ok().map(|options| options[2]);
+        Some((effective_dispatch_limit(reported), reported))
+    })
+}
+
+/// The path of the host device ([`split_path`]), and what it reported.
+pub(crate) fn host_split_path() -> (SplitPath, Option<u32>) {
+    match host_dispatch_limit() {
+        Some((limit, reported)) => (split_path(limit), reported),
+        None => (SplitPath::Parts, None),
+    }
+}
 
 /// Signature for a group-base root constant followed by a dispatch.
 pub(crate) fn split_signature(
@@ -527,16 +587,26 @@ pub(crate) unsafe fn execute_split(
 /// per-dispatch guard independently of the scene or output resolution.
 /// The GPU writes the nonempty command count after the records.
 /// Returns the scratch buffer and offset.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn bound_split(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    path: SplitPath,
+) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let (dst, at) = list.indirect_slot(SPLIT_BYTES)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    let (bytes, how) = match path {
+        SplitPath::Parts => (SPLIT_BYTES, IN_PARTS),
+        SplitPath::Native => (NATIVE_BYTES, IN_PARTS | IN_NATIVE),
+    };
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, how).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
+/// With [`IN_PARTS`]: one record in place of the parts.
+const IN_NATIVE: u32 = 16;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
@@ -959,7 +1029,7 @@ mod tests {
                 let (source, mapped) = host.upload_buffer(Pool::Upload, 12).expect("upload");
                 std::ptr::copy_nonoverlapping(given.as_ptr().cast::<u8>(), mapped, 12);
                 source.Unmap(0, None);
-                let (scratch, offset) = bound_split(&list, (&source, 0)).expect("split clamp");
+                let (scratch, offset) = bound_split(&list, (&source, 0), SplitPath::Parts).expect("split clamp");
                 list.list.SetComputeRootSignature(&probe.root);
                 list.list.SetPipelineState(&probe.pso);
                 list.list.SetComputeRoot32BitConstant(0, probe_len, 0);
@@ -1030,6 +1100,142 @@ mod tests {
             CloseHandle(event).expect("close event");
         }
     }
+
+    #[test]
+    fn dispatch_path_selection_follows_the_reported_limit() {
+        // (reported by the device, effective limit, path)
+        let cases = [
+            (None, PART, SplitPath::Parts),                       // query failed or unknown feature
+            (Some(0), PART, SplitPath::Parts),                    // malformed, below the baseline
+            (Some(1), PART, SplitPath::Parts),
+            (Some(PART - 1), PART, SplitPath::Parts),
+            (Some(PART), PART, SplitPath::Parts),                 // baseline runtime or device
+            (Some(GROUP_LIMIT - 1), GROUP_LIMIT - 1, SplitPath::Parts),
+            (Some(GROUP_LIMIT), GROUP_LIMIT, SplitPath::Native),  // exactly the guard
+            (Some(GROUP_LIMIT + 1), GROUP_LIMIT + 1, SplitPath::Native),
+            (Some(u32::MAX), u32::MAX, SplitPath::Native),        // unsigned: not -1
+        ];
+        for (reported, limit, path) in cases {
+            assert_eq!(effective_dispatch_limit(reported), limit, "limit for {reported:?}");
+            assert_eq!(split_path(limit), path, "path for {reported:?}");
+        }
+        // The parts' arithmetic never adds to the limit unchecked.
+        assert_eq!(SPLIT, 17);
+        assert_eq!(GROUP_LIMIT.div_ceil(PART), SPLIT);
+        assert_eq!(u32::MAX.div_ceil(PART), 65_537);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 runtime and adapter reporting Max1DDispatchSize >= GROUP_LIMIT"]
+    fn native_large_dispatch_on_gpu() {
+        const PROBE_VALUE: u32 = 7;
+        const PROBE_TAIL: u32 = 16;
+        let host = host().expect("D3D12 host");
+        let (limit, reported) = host_dispatch_limit().expect("dispatch limit");
+        eprintln!("Max1DDispatchSize reported {reported:?}, effective {limit}, path {:?}", split_path(limit));
+        if split_path(limit) != SplitPath::Native {
+            // Not a pass: the loaded runtime or adapter cannot run the path.
+            eprintln!(
+                "BLOCKED: this runtime/adapter reports {reported:?} < {GROUP_LIMIT}; the native path is not exercised"
+            );
+            return;
+        }
+        let cases = [
+            ([GROUP_LIMIT, 1, 1], [GROUP_LIMIT, 1, 1]),
+            ([259_200, 1, 1], [259_200, 1, 1]),
+            ([65_536, 1, 1], [65_536, 1, 1]),
+            ([GROUP_LIMIT + 1, 1, 1], [0, 0, 0]),
+            ([u32::MAX, 1, 1], [0, 0, 0]),
+            ([170_840, 0, 1], [0, 0, 0]),
+            ([0, 1, 1], [0, 0, 0]),
+            ([32, 2, 1], [32, 2, 1]),
+        ];
+        let probe = make_from(&host.device, r#"
+            cbuffer Constants : register(b0) { uint limit; uint value; uint base; };
+            RWStructuredBuffer<uint> hits : register(u0);
+            [numthreads(1, 1, 1)]
+            void main(uint3 id : SV_GroupID) {
+                uint logical = base + id.x;
+                if (logical < limit) {
+                    InterlockedAdd(hits[logical], value);
+                }
+            }
+        "#).expect("probe shader");
+        let argument = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+            ..Default::default()
+        };
+        let desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: 12,
+            NumArgumentDescs: 1,
+            pArgumentDescs: &argument,
+            NodeMask: 0,
+        };
+        // SAFETY: all resources stay live through fence completion.
+        unsafe {
+            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            }).expect("direct queue");
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let event = CreateEventW(None, false, false, None).expect("event");
+            let mut signature = None::<ID3D12CommandSignature>;
+            host.device.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut signature)
+                .expect("dispatch signature");
+            let signature = signature.expect("dispatch-only signature");
+            for (ix, (given, groups)) in cases.into_iter().enumerate() {
+                let list = host.new_list().expect("command list");
+                let active = groups[0];
+                let probe_len = active + PROBE_TAIL;
+                let probe_bytes = u64::from(probe_len) * 4;
+                let output_size = NATIVE_BYTES + probe_bytes;
+                let readback = host.read_back_buffer(Pool::Diagnostics, output_size).expect("readback");
+                let hits = host.uav_buffer(Pool::Diagnostics, probe_bytes).expect("probe output");
+                let (zeroes, mapped) = host.upload_buffer(Pool::Upload, probe_bytes).expect("initial contents");
+                std::ptr::write_bytes(mapped, 0, probe_bytes as usize);
+                zeroes.Unmap(0, None);
+                list.list.ResourceBarrier(&[transition(&hits, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.list.CopyBufferRegion(&hits, 0, &zeroes, 0, probe_bytes);
+                list.list.ResourceBarrier(&[transition(&hits, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                let (source, mapped) = host.upload_buffer(Pool::Upload, 12).expect("upload");
+                std::ptr::copy_nonoverlapping(given.as_ptr().cast::<u8>(), mapped, 12);
+                source.Unmap(0, None);
+                let (scratch, offset) = bound_split(&list, (&source, 0), SplitPath::Native).expect("native clamp");
+                list.list.SetComputeRootSignature(&probe.root);
+                list.list.SetPipelineState(&probe.pso);
+                list.list.SetComputeRoot32BitConstant(0, probe_len, 0);
+                list.list.SetComputeRoot32BitConstant(0, PROBE_VALUE, 1);
+                list.list.SetComputeRoot32BitConstant(0, 0, 2);
+                list.list.SetComputeRootUnorderedAccessView(3, hits.GetGPUVirtualAddress());
+                list.list.ExecuteIndirect(&signature, 1, &scratch, offset, None, 0);
+                list.list.ResourceBarrier(&[transition(&hits, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                wait(&list, Wait::CopyBefore);
+                list.list.CopyBufferRegion(&readback, 0, &scratch, offset, NATIVE_BYTES);
+                list.list.CopyBufferRegion(&readback, NATIVE_BYTES, &hits, 0, probe_bytes);
+                list.close();
+
+                let value = ix as u64 + 1;
+                queue.ExecuteCommandLists(&[Some(list.list.cast().expect("closed command list"))]);
+                queue.Signal(&fence, value).expect("signal");
+                fence.SetEventOnCompletion(value, event).expect("set completion event");
+                assert_eq!(WaitForSingleObject(event, 10_000), WAIT_OBJECT_0, "native dispatch for {given:?}");
+                host.device.GetDeviceRemovedReason().expect("device still valid");
+                assert_eq!(host.log_messages(), None, "D3D12 error for {given:?}");
+                let mut mapped = std::ptr::null_mut();
+                readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: output_size as usize }), Some(&mut mapped))
+                    .expect("map completed readback");
+                let words = std::slice::from_raw_parts(mapped.cast::<u32>(), output_size as usize / 4);
+                let (record, hits) = words.split_at(NATIVE_BYTES as usize / 4);
+                assert_eq!(record, groups, "native record for {given:?}");
+                let (covered, tail) = hits.split_at(active as usize);
+                let expected_hits = PROBE_VALUE * groups[1] * groups[2];
+                assert_eq!(covered.iter().position(|&value| value != expected_hits), None, "group coverage for {given:?}");
+                assert!(tail.iter().all(|&value| value == 0), "unexpected groups for {given:?}");
+                readback.Unmap(0, None);
+            }
+            CloseHandle(event).expect("close event");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1042,7 +1248,9 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, SPLIT_BYTES, SPLIT_COUNT_OFFSET, make_for, record_clamp_at};
+    use super::{
+        GROUP_LIMIT, IN_NATIVE, IN_PARTS, NATIVE_BYTES, SOURCE, SPLIT_BYTES, SPLIT_COUNT_OFFSET, make_for, record_clamp_at,
+    };
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -1213,6 +1421,44 @@ mod clamp_shader_tests {
             }
         }
 
+        // 2b. The native single record (IN_PARTS | IN_NATIVE): the logical
+        // arguments after the guard, written as one ordinary dispatch; no
+        // work, whatever the arguments, is written as zeros while the
+        // diagnostics compare the logical arguments.
+        // (Given, written, changed records.)
+        let native_cases: [([u32; 3], [u32; 3], u32); 8] = [
+            ([GROUP_LIMIT, 1, 1], [GROUP_LIMIT, 1, 1], 0),
+            ([259_200, 1, 1], [259_200, 1, 1], 0),
+            ([65_535, 1, 1], [65_535, 1, 1], 0),
+            ([GROUP_LIMIT + 1, 1, 1], [0, 0, 0], 1),
+            ([u32::MAX, 1, 1], [0, 0, 0], 1),
+            ([170_840, 0, 1], [0, 0, 0], 0), // no work asked: not a changed record
+            ([0, 1, 1], [0, 0, 0], 0),
+            ([32, 2, 1], [32, 2, 1], 0),
+        ];
+        let native: Vec<_> = native_cases
+            .iter()
+            .map(|&(given, ..)| {
+                let (src, src_p) = make_shared(256);
+                let (dst, dst_p) = make_shared(NATIVE_BYTES);
+                let (budget, budget_p) = make_shared(256);
+                // SAFETY: three dwords into a 256-byte buffer.
+                unsafe { std::ptr::copy_nonoverlapping(given.as_ptr(), src_p, 3) };
+                (src, dst, dst_p, budget, budget_p)
+            })
+            .collect();
+        // A record that does not fit the budget is wholly rejected.
+        let (full_src, full_src_p) = make_shared(256);
+        let (full_dst, full_dst_p) = make_shared(NATIVE_BYTES);
+        let (full_budget, full_budget_p) = make_shared(256);
+        // SAFETY: three dwords into a 256-byte buffer; budget word 0.
+        unsafe {
+            *full_src_p.add(0) = 1000;
+            *full_src_p.add(1) = 1;
+            *full_src_p.add(2) = 1;
+            *full_budget_p.add(0) = (1u32 << 27) - 64_000 + 1; // one unit too little
+        }
+
         // SAFETY: plain D3D12 command queue/list execution and fence sync.
         unsafe {
             let queue: ID3D12CommandQueue = device
@@ -1279,6 +1525,29 @@ mod clamp_shader_tests {
                 0,
             ));
 
+            for (src, dst, _, budget, _) in &native {
+                assert!(record_clamp_at(
+                    &clamp,
+                    &list,
+                    (dst, 0),
+                    budget.GetGPUVirtualAddress(),
+                    (src, 0),
+                    None,
+                    (2, 12, 1),
+                    IN_PARTS | IN_NATIVE,
+                ));
+            }
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
+                (&full_dst, 0),
+                full_budget.GetGPUVirtualAddress(),
+                (&full_src, 0),
+                None,
+                (2, 12, 1),
+                IN_PARTS | IN_NATIVE,
+            ));
+
             list.Close().expect("Close");
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
@@ -1314,6 +1583,19 @@ mod clamp_shader_tests {
             assert_eq!(*split_budget_p.add(0), 115_200 * 64);
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
+
+            // Verify Case 2b (the native single record).
+            for ((given, written, changed), (_, _, dst_p, _, budget_p)) in native_cases.iter().zip(&native) {
+                assert_eq!(std::slice::from_raw_parts(*dst_p, 3), written, "native record for {given:?}");
+                let cost = if written[0] == 0 { 0 } else { written[0] * written[1] * written[2] * 64 };
+                assert_eq!(*budget_p.add(0), cost, "native budget for {given:?}");
+                assert_eq!(*budget_p.add(5), *changed, "native changed records for {given:?}");
+                assert_eq!(*budget_p.add(6), 1, "one original record for {given:?}");
+            }
+            assert_eq!(std::slice::from_raw_parts(full_dst_p, 3), [0, 0, 0], "a record over the budget runs empty");
+            assert_eq!(*full_budget_p.add(0), 1u32 << 27, "and saturates the budget");
+            assert_eq!(*full_budget_p.add(5), 1);
+            assert_eq!(*full_budget_p.add(6), 1);
 
             // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
             assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));

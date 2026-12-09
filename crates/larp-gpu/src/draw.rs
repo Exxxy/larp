@@ -7075,7 +7075,17 @@ impl State {
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
         let parts = based.filter(|_| exempt.is_none());
-        let split_signature = parts.and_then(|part| {
+        // Where the device runs a one-dimensional dispatch of the guard's
+        // size, one ordinary dispatch of the clamped record; else in parts.
+        let native = parts.is_some() && {
+            let (path, reported) = crate::indirect::host_split_path();
+            let native = path == crate::indirect::SplitPath::Native;
+            if native {
+                once!(max_1d_dispatch = ?reported, "large compute dispatches: using the device's native one-dimensional dispatch");
+            }
+            native
+        };
+        let split_signature = parts.filter(|_| !native).and_then(|part| {
             p.split_signature
                 .get_or_init(|| {
                     let device = &crate::host::host()?.device;
@@ -7122,7 +7132,12 @@ impl State {
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
             let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+                let path = if native {
+                    crate::indirect::SplitPath::Native
+                } else {
+                    crate::indirect::SplitPath::Parts
+                };
+                crate::indirect::bound_split(list, (&args.buffer, offset), path)
             } else {
                 Some((args.buffer.clone(), offset))
             };
@@ -7190,7 +7205,11 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            if let (Some(signature), Some(_)) = (split_signature, parts) {
+            if let (true, Some((param, dword)), Some(signature)) = (native, parts, &fallback_signature) {
+                // The record is the clamped dispatch itself, at group base 0.
+                list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+            } else if let (Some(signature), Some(_)) = (split_signature, parts) {
                 list.keep(signature);
                 crate::indirect::execute_split(&list.list, signature, (&bounded, at));
             } else if let (Some((param, dword)), Some(signature)) = (parts, &fallback_signature) {
