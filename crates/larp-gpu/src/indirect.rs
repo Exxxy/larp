@@ -494,6 +494,30 @@ pub(crate) fn split_signature(
     signature.ok_or_else(windows::core::Error::empty)
 }
 
+/// Records the execution of a [`bound_split`] record at `at` of `scratch`
+/// through `signature` ([`split_signature`]), then restores the group-base
+/// root constant `(param, dword)` to 0, as the individual commands of the
+/// fallback do. Each record of the signature writes its part's base to the
+/// constant, so without this the list is left holding the last part's base
+/// for the next command that reads it.
+///
+/// # Safety
+/// An open list with the compute root signature and pipeline of `signature`
+/// bound and everything they read set; `scratch` and `signature` live until
+/// the list's execution completes.
+pub(crate) unsafe fn execute_split(
+    list: &ID3D12GraphicsCommandList,
+    signature: &ID3D12CommandSignature,
+    (scratch, at): (&ID3D12Resource, u64),
+    (param, dword): (u32, u32),
+) {
+    // SAFETY: the caller's.
+    unsafe {
+        list.ExecuteIndirect(signature, SPLIT, scratch, at, scratch, at + SPLIT_COUNT_OFFSET);
+        list.SetComputeRoot32BitConstant(param, 0, dword);
+    }
+}
+
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
@@ -926,6 +950,7 @@ mod tests {
                 list.list.SetPipelineState(&probe.pso);
                 list.list.SetComputeRoot32BitConstant(0, probe_len, 0);
                 list.list.SetComputeRoot32BitConstant(0, PROBE_VALUE, 1);
+                list.list.SetComputeRoot32BitConstant(0, 0, 2);
                 list.list.SetComputeRootUnorderedAccessView(3, hits.GetGPUVirtualAddress());
                 if fallback {
                     for part in 0..SPLIT {
@@ -933,11 +958,14 @@ mod tests {
                         let args = offset + u64::from(part) * PART_BYTES + 4;
                         list.list.ExecuteIndirect(&fallback_signature, 1, &scratch, args, None, 0);
                     }
+                    list.list.SetComputeRoot32BitConstant(0, 0, 2);
                 } else {
-                    list.list.ExecuteIndirect(
-                        &signature, SPLIT, &scratch, offset, &scratch, offset + SPLIT_COUNT_OFFSET,
-                    );
+                    execute_split(&list.list, &signature, (&scratch, offset), (0, 2));
                 }
+                // A command after the split that reads the group base must
+                // see the title's value, 0, not the last part's: it adds one
+                // value at hits[0].
+                list.list.Dispatch(1, 1, 1);
                 list.list.ResourceBarrier(&[transition(&hits, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 wait(&list, Wait::CopyBefore);
                 list.list.CopyBufferRegion(&readback, 0, &scratch, offset, SPLIT_BYTES);
@@ -962,6 +990,12 @@ mod tests {
                     let base = part as u32 * PART;
                     assert_eq!(command, [base, groups[0].saturating_sub(base).min(PART), groups[1], groups[2]], "input {given:?}");
                 }
+                // The witness dispatch after the split added one value at
+                // hits[0]: at the group base the list holds after the split.
+                let mut hits = hits.to_vec();
+                hits[0] = hits[0]
+                    .checked_sub(PROBE_VALUE)
+                    .unwrap_or_else(|| panic!("no command after the split ran at group base 0 for {given:?}, fallback={fallback}"));
                 let (covered, tail) = hits.split_at(active as usize);
                 let expected_hits = PROBE_VALUE * groups[1] * groups[2];
                 assert_eq!(covered.iter().position(|&value| value != expected_hits), None, "group coverage for {given:?}, fallback={fallback}");
