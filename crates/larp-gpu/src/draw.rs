@@ -7190,9 +7190,9 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            if let (Some(signature), Some(base)) = (split_signature, parts) {
+            if let (Some(signature), Some(_)) = (split_signature, parts) {
                 list.keep(signature);
-                crate::indirect::execute_split(&list.list, signature, (&bounded, at), base);
+                crate::indirect::execute_split(&list.list, signature, (&bounded, at));
             } else if let (Some((param, dword)), Some(signature)) = (parts, &fallback_signature) {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);

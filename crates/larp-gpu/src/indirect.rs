@@ -495,11 +495,15 @@ pub(crate) fn split_signature(
 }
 
 /// Records the execution of a [`bound_split`] record at `at` of `scratch`
-/// through `signature` ([`split_signature`]), then restores the group-base
-/// root constant `(param, dword)` to 0, as the individual commands of the
-/// fallback do. Each record of the signature writes its part's base to the
-/// constant, so without this the list is left holding the last part's base
-/// for the next command that reads it.
+/// through `signature` ([`split_signature`]).
+///
+/// Each record of the signature sets the group-base root constant of its
+/// part. D3D12 resets root arguments that an indirect command signature
+/// changed to zero once `ExecuteIndirect` completes (Indirect Drawing,
+/// "State leakage"), so the next command reads base 0 without an explicit
+/// restore; other DWORDs of the same root constant block are untouched. The
+/// dispatch-only fallback differs: its bases are set by CPU-recorded
+/// setters the signature does not touch, so it restores 0 itself.
 ///
 /// # Safety
 /// An open list with the compute root signature and pipeline of `signature`
@@ -509,13 +513,9 @@ pub(crate) unsafe fn execute_split(
     list: &ID3D12GraphicsCommandList,
     signature: &ID3D12CommandSignature,
     (scratch, at): (&ID3D12Resource, u64),
-    (param, dword): (u32, u32),
 ) {
     // SAFETY: the caller's.
-    unsafe {
-        list.ExecuteIndirect(signature, SPLIT, scratch, at, scratch, at + SPLIT_COUNT_OFFSET);
-        list.SetComputeRoot32BitConstant(param, 0, dword);
-    }
+    unsafe { list.ExecuteIndirect(signature, SPLIT, scratch, at, scratch, at + SPLIT_COUNT_OFFSET) };
 }
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
@@ -862,6 +862,12 @@ mod tests {
     #[test]
     #[ignore = "requires a D3D12 adapter with enhanced barriers"]
     fn native_gather_dispatch_records_on_gpu() {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Mode {
+            Counted,
+            Fallback,
+            Alternating,
+        }
         const PROBE_VALUE: u32 = 7;
         const PROBE_TAIL: u32 = 16;
         let host = host().expect("D3D12 host");
@@ -922,11 +928,19 @@ mod tests {
             host.device.CreateCommandSignature(&fallback_desc, None::<&ID3D12RootSignature>, &mut fallback_signature)
                 .expect("fallback signature");
             let fallback_signature = fallback_signature.expect("dispatch-only signature");
-            let runs = cases.into_iter().map(|case| (case, false)).chain([
-                (([460_800, 1, 1], [460_800, 1, 1], 8), true),
-                (([GROUP_LIMIT, 1, 1], [GROUP_LIMIT, 1, 1], 17), true),
+            // Counted, dispatch-only fallback, and both in one list (counted
+            // then fallback, then counted again), so each path starts from
+            // the state the other leaves.
+            let runs = cases.into_iter().map(|case| (case, Mode::Counted)).chain([
+                (([65_535, 1, 1], [65_535, 1, 1], 1), Mode::Fallback),
+                (([0, 1, 1], [0, 1, 1], 0), Mode::Fallback),
+                (([460_800, 1, 1], [460_800, 1, 1], 8), Mode::Fallback),
+                (([GROUP_LIMIT, 1, 1], [GROUP_LIMIT, 1, 1], 17), Mode::Fallback),
+                (([65_536, 1, 1], [65_536, 1, 1], 2), Mode::Alternating),
+                (([0, 1, 1], [0, 1, 1], 0), Mode::Alternating),
+                (([259_200, 1, 1], [259_200, 1, 1], 4), Mode::Alternating),
             ]);
-            for (ix, ((given, groups, count), fallback)) in runs.enumerate() {
+            for (ix, ((given, groups, count), mode)) in runs.enumerate() {
                 // Each case has a fresh command-list budget.
                 let list = host.new_list().expect("command list");
                 let active = if count == 0 { 0 } else { groups[0] };
@@ -952,19 +966,30 @@ mod tests {
                 list.list.SetComputeRoot32BitConstant(0, PROBE_VALUE, 1);
                 list.list.SetComputeRoot32BitConstant(0, 0, 2);
                 list.list.SetComputeRootUnorderedAccessView(3, hits.GetGPUVirtualAddress());
-                if fallback {
+                let mut passes = 0;
+                if mode != Mode::Fallback {
+                    execute_split(&list.list, &signature, (&scratch, offset));
+                    passes += 1;
+                }
+                if mode != Mode::Counted {
                     for part in 0..SPLIT {
                         list.list.SetComputeRoot32BitConstant(0, part * PART, 2);
                         let args = offset + u64::from(part) * PART_BYTES + 4;
                         list.list.ExecuteIndirect(&fallback_signature, 1, &scratch, args, None, 0);
                     }
+                    // CPU-set bases are not reset by the indirect call.
                     list.list.SetComputeRoot32BitConstant(0, 0, 2);
-                } else {
-                    execute_split(&list.list, &signature, (&scratch, offset), (0, 2));
+                    passes += 1;
                 }
-                // A command after the split that reads the group base must
-                // see the title's value, 0, not the last part's: it adds one
-                // value at hits[0].
+                if mode == Mode::Alternating {
+                    execute_split(&list.list, &signature, (&scratch, offset));
+                    passes += 1;
+                }
+                // The counted signature leaves no base behind (D3D12 resets
+                // root arguments an indirect signature set), and the fallback
+                // restores its own. A command after either must read base 0
+                // and the other DWORDs of the block (limit, value) intact:
+                // it adds one value at hits[0].
                 list.list.Dispatch(1, 1, 1);
                 list.list.ResourceBarrier(&[transition(&hits, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 wait(&list, Wait::CopyBefore);
@@ -978,7 +1003,7 @@ mod tests {
                 fence.SetEventOnCompletion(value, event).expect("set completion event");
                 assert_eq!(WaitForSingleObject(event, 10_000), WAIT_OBJECT_0, "GPU clamp for {given:?}");
                 host.device.GetDeviceRemovedReason().expect("device still valid");
-                assert_eq!(host.log_messages(), None, "D3D12 error for {given:?}, fallback={fallback}");
+                assert_eq!(host.log_messages(), None, "D3D12 error for {given:?}, mode={mode:?}");
                 let mut mapped = std::ptr::null_mut();
                 readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: output_size as usize }), Some(&mut mapped))
                     .expect("map completed readback");
@@ -995,11 +1020,11 @@ mod tests {
                 let mut hits = hits.to_vec();
                 hits[0] = hits[0]
                     .checked_sub(PROBE_VALUE)
-                    .unwrap_or_else(|| panic!("no command after the split ran at group base 0 for {given:?}, fallback={fallback}"));
+                    .unwrap_or_else(|| panic!("no command after the split ran at group base 0 for {given:?}, mode={mode:?}"));
                 let (covered, tail) = hits.split_at(active as usize);
-                let expected_hits = PROBE_VALUE * groups[1] * groups[2];
-                assert_eq!(covered.iter().position(|&value| value != expected_hits), None, "group coverage for {given:?}, fallback={fallback}");
-                assert!(tail.iter().all(|&value| value == 0), "unexpected groups for {given:?}, fallback={fallback}");
+                let expected_hits = PROBE_VALUE * groups[1] * groups[2] * passes;
+                assert_eq!(covered.iter().position(|&value| value != expected_hits), None, "group coverage for {given:?}, mode={mode:?}");
+                assert!(tail.iter().all(|&value| value == 0), "unexpected groups for {given:?}, mode={mode:?}");
                 readback.Unmap(0, None);
             }
             CloseHandle(event).expect("close event");
