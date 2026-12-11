@@ -8,13 +8,14 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 | Exit Code (Decimal) | Hex Code | Meaning | Primary Fix |
 |---|---|---|---|
-| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Larp\cache`. |
+| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower Texture Detail in `F10`, delete `Larp\cache`; leave `stream_budget` at default or 2500 on 8–12 GB cards (not lower, see `+0x2279daa` in section 3). |
 | **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from `play.log` when reporting the hang. |
 | **`-1073741819`** | `0xC0000005` | Access violation | Check the unhandled exception in `crashes.log`. For `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B. For `larp-image-…dll+0x56edab` reading `0xe` on Windows, see section 2F. |
 | **`-1073740791`** | `0xC0000409` | Abort | Check the last diagnostic in `play.log` or `crashes.log` first. If it says `(WaterTarget): no host copy of the texture; stopping`, follow section 2C. |
 | **`-1073741515`** | `0xC0000135` | Windows could not find a DLL that `larp.exe` needs to start | Install the [Microsoft Visual C++ 2015-2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe), then start Larp again. Restart Windows only if the installer asks. Don't download single DLL files from other sites. If it still happens, start `series-s.cmd` or `series-x.cmd` from a complete FULL package instead of a third-party launcher, and say in your report whether that works. |
 | **`78`** | `0x4E` | larp's own stop: the GPU lacks a capability larp needs (`host device: unsupported GPU` in `play.log`). Either it does not support `SV_Barycentrics` or mesh shaders (SM 6.6), or it has no DirectX ray tracing | Not supported (see the GTX 10-Series entry in section 4). If the log line names `SV_Barycentrics` or mesh shaders, nothing bypasses it: there is no fallback. Only for the ray tracing stop does `LARP_ALLOW_NO_RT=1` run anyway; expect a crash in 3D scenes. Under Wine/Proton these answers come from vkd3d-proton: keep it and the Vulkan driver current, and check `VKD3D_CONFIG` for `nodxr`. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
+| **`-805306369`** | `0xCFFFFFFF` | Windows ended `larp.exe` after it stopped responding ("larp.exe is not responding" closed, by you or by Windows): a **hang**, not a crash, so there is no crash address | Before closing the window, wait about 30 s: if the title's own watchdog ends it first, the exit is `0x80000003` at `+0x2215c35`/`+0x23cf683` (section 3), and with `set LARP_STACKS_AT_KILL=1` `play.log` shows what every thread was stuck on. Report with `larp zip-logs`, the last lines of `play.log`, what you were doing, and whether sound kept playing. |
 
 ---
 
@@ -89,6 +90,11 @@ On `v1.2.3-amd.2`, the startup message ending in `(LARP_COMPILER_GUARD=0: not)` 
 
 ---
 
+### F. High Memory Use: Commit and the Page File
+- **Why larp's commit is so high:** Windows counts all of the graphics card's memory that larp uses in the process's commit, besides the PC memory it uses. So larp's commit is about **RAM in use + VRAM in use**: on an 8 GB card that is full, about 8 GB more than Task Manager's memory column; at 4K on a 24–32 GB card it can pass 30 GB. This is how Windows counts video memory, not a leak, and a bigger card raises it.
+- **What the log says:** in builds after v1.3.1-rc.2 the once-a-minute `memory:` line in `play.log` ends with `process commit N MB; system commit N of N MB`: larp's own commit, and the whole PC's commit against its limit (RAM + page file). When the system commit reaches the limit, allocations fail and the game can crash or stop with an out-of-memory error.
+- **Fix:** keep the page file at **System managed size** on an SSD with free space (`Win+R`, `SystemPropertiesPerformance.exe`, **Advanced > Virtual memory**), or at least **16 GB** on PCs with 16 GB of RAM, and close other memory-heavy apps.
+
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset
 
 Whenever the game exits with **`-2147483645`**, open **`Larp\data\7952987A\crashes.log`** in Notepad and look at `#0` at the end of the file:
@@ -118,18 +124,27 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Cause:** On cards whose DXGI local budget is under 10 GiB, larp automatically enables shared memory for the render-target alias pool (`LARP_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM. Discarded render targets read without a fresh write can sample leftover data from other pool members, causing green/red fringes along water/object edges ([#5320](https://github.com/larpcity/larp/issues/5320)) or green/yellow blocks in Focus on Series S ([#4307](https://github.com/larpcity/larp/pull/4307)).
 - **Workaround:** Set `LARP_ALIAS_SHARE=0` (in `launch.ps1` / `user.env` or your shell) to give each alias-pool target its own backing memory.
 
-### `+0x2219650` — Crashes During Boot Screens on Series S
-- **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
-- **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).
-- **Fix:** Open `Larp\data\7952987A\settings.ini` and change `upscaler_mode` to `quality` or `performance`, or use `series-x.cmd`.
+### `+0x2219650` — Crashes During Boot Screens
+
+**Series S profile with native `1920x1080` DLAA**
+
+- **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`.
+- **Fix:** If the registers match and `Larp\data\7952987A\settings.ini` has `upscaler_mode = native`, try `quality` or `performance`, or launch with `series-x.cmd`.
+
+**Intel Arc 140V with default upscaler settings**
+
+- **Registers:** `rdx = rdi = 0x3fa`, `r8 = rsi = 0x10`, with caller `#1` at `+0x4fac413`.
+- **Cause:** Unknown. Both v1.2.4 crashes used the Series S profile with `upscaler_mode = default`. [Logs from #2959](https://github.com/larpcity/larp/issues/2959#issuecomment-7501329901)
+
+If you hit this breakpoint with another signature, attach the archive from `bin\larp.exe zip-logs` and give the build and profile. It includes the registers and caller in `crashes.log` and the messages leading up to the crash in `play.log`.
 
 ### `+0x2237178` or `+0x2237320` — Crashes Within 1 Second (`System Init, Frame 0`)
 - **Exact Cause:** Package mount failure — `appdata0.rpf` is missing, corrupted, renamed (e.g. `appdata0 (1).rpf`), or `game_scarlett_master.exe` is in a parent folder above the `.rpf` files.
 - **Fix:** Keep `game_scarlett_master.exe` in the exact same directory as `appdata0.rpf` and the other `.rpf` archives, and re-run `configure.cmd`.
 
 ### `+0x1ce6e13` or `+0x29defb1` — Crashes During Boot or 1–4 Minutes Into Loading Screen
-- **Exact Cause:** Truncated or zero-filled `.rpf` files (often `pack\story000_restofworld\story000_restofworld.rpf` or `levels.rpf` from an interrupted copy/extraction that still shows the expected file size).
-- **Fix:** Re-verify file integrity and re-copy any corrupted `.rpf` files from your original backup.
+- **Exact Cause:** Truncated or zero-filled `.rpf` files (for example, `pack\story000_restofworld\story000_restofworld.rpf`, `levels.rpf`, or `packs.rpf`). An interrupted copy or extraction can leave a file smaller than expected or leave zero-filled data in a file that still has the expected size.
+- **Fix:** Compare the extracted files with your original backup ([report #5440](https://github.com/larpcity/larp/issues/5440)). Start with file sizes. If sizes match, compare SHA-256 hashes of the extracted file and a known-good copy to catch corruption that leaves the size unchanged. In PowerShell, run `Get-FileHash -Algorithm SHA256 -LiteralPath 'C:\path\to\packs.rpf'` for each copy. A passing archive integrity test only verifies the archive you tested. Check the extracted files separately. Re-copy or re-extract any mismatched files from your original backup.
 
 ### `+0x4dcbc9d` — Crashes About 15 Seconds After Launch (`Frame: 82`)
 - **Registers:** `rax = 0x17fb0`, `rbx = 0x50`, `rsi = r8 = 0x6c0`
@@ -197,6 +212,10 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Windows warns about low commit headroom during play**
   - If `play.log` says `Windows commit headroom fell below 4 GiB`, Larp has stopped retaining additional drawn pipelines and quad mask variants because Windows is close to its system-wide commit limit. In Task Manager, open **Performance → Memory** and compare the two **Committed** numbers (in use / limit). Under **Details**, right-click a column heading, choose **Select columns → Commit size**, then sort that column largest first. Compare readings over time to see which process is growing.
   - After a crash, check **Event Viewer → Windows Logs → System** around the warning. Convert timestamps ending in `Z` in `play.log` from UTC to Event Viewer's local time. If Windows recorded **Resource-Exhaustion-Detector** event **2004**, its message names the largest consumers at that moment. On an [RTX 3060 12 GB system](https://github.com/larpcity/larp/issues/2446#issuecomment-7534803812), a peripheral utility had committed 29.9 GB and Larp 22.8 GB. Check for a growing background process before changing the page file.
+- **First Start After Updating From v1.1.x to v1.2+ Queues ~88,000 Pipelines Once (pipeline warmup investigation `#2675`, F10 item `#2714`):**
+  - Expected one-time rebuild, not a hang. The v1.2.0 translator batch and the v1.2.2/`#1858` static-sampler places changed the compiled pipeline blobs' identity; the list format and pipeline keys did not change, but blobs written by v1.1.12 cannot be used by v1.2.3. The first v1.2.3 start therefore compiles the ~88,000 listed pipelines again, which can take a while and looks like a huge queue.
+  - Let it finish once. Do **not** delete `cache\pipelines`: the run replaces the old blobs as it goes, and later starts load them. Expect the next start to be much shorter, compiling only new or changed pipelines.
+  - `logs\play.log` now says which it is: `pipelines: warm start reusing N blobs, K made without (cold rebuild|warm reuse); S already on disk and skipped`. `N` counts only successful loads from a blob; `S` counts entries found on disk and skipped without being loaded. The rebuilding start says `(cold rebuild)`, a start whose listed entries were all already on disk and which made nothing says `(manifest skip)`, and a start that created at least a quarter of its pipelines from their blobs says `(warm reuse)`. This line is INFO, so it appears in normal release logs.
 - **Pipelines That Were Compiled Before Hitch on First Use Again (Suspect Warm Manifest):**
   - The start skips pipelines whose compiled file is already on disk using `warm-manifest-v1.bin` in `cache\pipelines\blobs-...\` (or under `LARP_PIPELINE_CACHE_DIR`). It is rebuilt by itself for a new larp build, driver, D3D12 runtime, replacement shaders, translation setting, or any other `LARP_`/`VKD3D_` setting except runtime-only ones (`LARP_LOG`, `LARP_PRELOAD*`, `LARP_KEEP_*`, `LARP_QUAD_PREWARM`, ...), and an entry whose file is missing is compiled as usual. If you still suspect it, close larp and delete just `warm-manifest-v1.bin` (the next start translates every listed pipeline once and writes it again), or run once with `LARP_WARM_MANIFEST=verify` and look for `pipeline warm manifest: an entry names another blob` in `play.log`. `LARP_WARM_MANIFEST=0` turns it off. Do not delete the rest of `cache\` for this.
 - **Stuck in First-Person View After an Update:**
