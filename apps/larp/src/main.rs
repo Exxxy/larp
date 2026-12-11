@@ -18,6 +18,8 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+#[cfg(all(feature = "diagnostics", target_os = "windows", target_arch = "x86_64"))]
+mod police_glass;
 mod run;
 mod shader;
 mod startup_report;

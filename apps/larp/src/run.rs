@@ -281,6 +281,9 @@ pub fn run(
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    #[cfg(all(feature = "diagnostics", target_os = "windows", target_arch = "x86_64"))]
+    // SAFETY: the image is mapped and its title entry point has not run.
+    unsafe { crate::police_glass::install(&hash, image.base()) };
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
